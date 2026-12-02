@@ -11,13 +11,13 @@ validator() ->
     receive
         {validate, Ref, Reads, Writes, Client} ->
             Tag = make_ref(),
-            send_read_checks(..., Tag),  %% TODO: COMPLETE
-            case check_reads(..., Tag) of  %% TODO: COMPLETE
+            send_read_checks(Reads, Tag),
+            case check_reads(length(Reads), Tag) of
                 ok ->
-                    update(...),  %% TODO: COMPLETE
+                    update(Writes),
                     Client ! {Ref, ok};
                 abort ->
-                    %% TODO: ADD SOME CODE
+                    Client ! {Ref, abort}
             end,
             validator();
         stop ->
@@ -25,18 +25,18 @@ validator() ->
         _Old ->
             validator()
     end.
-    
+
 update(Writes) ->
-    lists:foreach(fun({_, Entry, Value}) -> 
-                  %% TODO: ADD SOME CODE
-                  end, 
+    lists:foreach(fun({_, Entry, Value}) ->
+                  Entry ! {write, Value}
+                  end,
                   Writes).
 
 send_read_checks(Reads, Tag) ->
     Self = self(),
-    lists:foreach(fun({Entry, Time}) -> 
-                  %% TODO: ADD SOME CODE
-                  end, 
+    lists:foreach(fun({Entry, Time}) ->
+                  Entry ! {check, Tag, Time, Self}
+                  end,
                   Reads).
 
 check_reads(0, _) ->

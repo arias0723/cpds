@@ -1,0 +1,336 @@
+\documentclass[a4paper, 10pt]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{graphicx}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{pgfplots}
+\usepackage{hyperref}
+\pgfplotsset{compat=1.18}
+\usepackage{microtype}
+\setlength{\emergencystretch}{3em}
+
+\lstdefinelanguage{erlang}{
+  morekeywords={case,of,end,if,receive,after,when,fun,spawn,true,false},
+  sensitive=true,
+  morecomment=[l]{\%},
+  morestring=[b]",
+}
+\lstset{
+  language=erlang,
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\bfseries,
+  commentstyle=\itshape\color{gray},
+  breaklines=true,
+  frame=single,
+  columns=fullflexible,
+}
+
+\pgfplotsset{
+  opty/.style={
+    width=0.48\textwidth, height=5.0cm,
+    grid=major, grid style={gray!25},
+    legend style={font=\footnotesize, draw=none, fill=none},
+    legend cell align=left,
+    tick label style={font=\footnotesize},
+    label style={font=\footnotesize},
+    mark size=1.6pt,
+  },
+  thr/.style={opty, ylabel={transactions ($10^3$/s)}, ymin=0},
+  succ/.style={opty, ylabel={success rate (\%)}},
+  range/.style={error bars/.cd, y dir=both, y explicit},
+}
+
+%opening
+\title{Seminar Report: Opty}
+\author{
+  \textbf{Shahroz Ali} -- shahroz.ali@estudiantat.upc.edu \\
+  \textbf{Jose Ricardo Arias Perez} -- jose.ricardo.arias@estudiantat.upc.edu \\[4pt]
+}
+\date{\normalsize November 30th, 2026}
+
+\begin{document}
+
+\maketitle
+
+\section{Introduction}
+
+This seminar implements \emph{Opty}, a transaction server that uses \emph{optimistic concurrency control} with backward validation. Transactions run without locks. Each one reads values and records their unique ``timestamp'', and buffers its writes locally. At commit, a single validator checks that nothing the transaction read has been overwritten in the meantime. If nothing has, it applies the writes; otherwise the transaction aborts. The store is shared mutable state built from Erlang processes (one per entry) that can be accessed concurrently and even remotely.\\
+We complete the code, study how each workload parameter affects the success rate, run the server on a separate Erlang node, and implement \emph{forward validation} as an alternative.
+
+% \paragraph{Methodology.} A headless benchmark (\texttt{experiments/bench.erl}) runs the unmodified \texttt{server}, \texttt{client} and \texttt{handler} modules. Each configuration runs for 3 trials of 3\,s, and every client reports its total and committed transactions. Configurations run one at a time, because the number of transactions is itself a measurement. \emph{Transactions} is the mean number of transactions (committed or aborted) per second, summed over all clients. \emph{Success rate} is committed/total over all clients and trials. The error bars on success rates show the lowest and highest rate of a \emph{single client} in any trial. Following the statement's hint, every experiment varies one parameter around a low-conflict \textbf{baseline: 4 clients, 1000 entries, 4 reads and 4 writes per transaction, 100\% of the store accessed}, which commits 97.4\% of the transactions. \texttt{experiments/run\_experiments.sh} reproduces all 74 configurations in about 13 minutes on an Apple M2 (8 cores). The variation in throughput between trials (standard deviation over mean) has a median of 3.9\%. It exceeds 10\% in 8 configurations with many clients, and reaches 48\% in one (forward validation, 64 clients, 100 entries), partly because other applications were running. Success rates are much more stable.
+
+% \paragraph{Correctness.} Before measuring, we checked the implementation with two tests (\path{experiments/occ_test.erl}). In the \emph{lost-update} test, 1--32 clients repeatedly read entry~1 and write its value plus one. The final value always equalled the number of commits. In the \emph{consistency} test, writers set entries 1 and 2 to the same value, and readers read both: no committed reader saw different values. As a check that the tests can fail, a validator that always commits lost 82\% of the updates.
+
+\section{Experiments and Questions}
+
+% The completed code follows the statement directly. An \texttt{entry} replies to \texttt{read} with \texttt{\{Ref, self(), Value, Time\}}, replaces its timestamp with a fresh \texttt{make\_ref()} on every \texttt{write}, and answers \texttt{check} with \texttt{ok} only if \texttt{Readtime == Time}. The \texttt{handler} serves reads from its write set first. Otherwise it asks the entry, records \texttt{\{Entry, Time\}} in the read set, and on \texttt{commit} sends \texttt{\{validate, Ref, Reads, Writes, Client\}} to the validator, which replies to the client directly. The \texttt{validator} sends all checks before collecting the replies, applies the writes only if all of them say \texttt{ok}, and the \texttt{server} answers \texttt{open} with \texttt{\{transaction, Validator, Store\}}.
+
+% \paragraph{A simple model.} At low contention, the abort rate turned out to be almost exactly proportional to the number of reads $R$, the number of writes $W$, the number of \emph{other} clients $C-1$, and $1/E$ (entries). A transaction aborts if one of its $R$ entries is overwritten by one of the $W$ writes of a transaction that another client commits while it runs, and each write hits a given entry with probability $1/E$. With our numbers, $P(\text{abort}) \approx 0.55\,R\,W\,(C-1)/E$ fits all the sweeps within about 15\% while the abort rate stays below $\sim$10\% (e.g.\ 2.6\% at the baseline, 0.65\% with $R=1$ or $W=1$, 5.3\% with 500 entries). Beyond that, the curves bend because aborts compound.
+
+\subsection{Number of concurrent clients}
+
+\textbf{Experiment.} We varied the number of clients from 1 to 128 (Figure~\ref{fig:clients}).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[thr, xlabel={concurrent clients}, xmode=log, log basis x=2,
+             xtick={1,2,4,8,16,32,64,128}, xticklabels={1,2,4,8,16,32,64,128},
+             legend pos=south east]
+\addplot coordinates {(1,27.4) (2,38.5) (4,45.5) (8,46.3) (16,44.4) (32,42.8) (64,40.5) (128,41.6)};
+\addplot coordinates {(1,27.4) (2,38.2) (4,44.3) (8,43.0) (16,37.5) (32,30.8) (64,23.3) (128,17.8)};
+\legend{all transactions, committed}
+\end{axis}
+\end{tikzpicture}\hfill
+\begin{tikzpicture}
+\begin{axis}[succ, xlabel={concurrent clients}, xmode=log, log basis x=2,
+             xtick={1,2,4,8,16,32,64,128}, xticklabels={1,2,4,8,16,32,64,128}]
+\addplot+[range] coordinates {(1,100.00) +=(0,0.00) -=(0,0.00) (2,99.21) +=(0,0.08) -=(0,0.06) (4,97.35) +=(0,0.13) -=(0,0.16) (8,92.93) +=(0,0.63) -=(0,0.29) (16,84.27) +=(0,0.87) -=(0,0.92) (32,71.91) +=(0,1.51) -=(0,2.08) (64,57.45) +=(0,3.55) -=(0,2.64) (128,42.80) +=(0,3.53) -=(0,4.93)};
+\end{axis}
+\end{tikzpicture}
+\caption{Number of concurrent clients (1000 entries, 4 reads, 4 writes). Error bars: lowest and highest success rate of a single client.}
+\label{fig:clients}
+\end{figure}
+
+\textbf{Question.} More clients means more transactions committing while a given transaction runs, so more of its reads are invalidated. The success rate falls from 100\% with one client (nobody else can invalidate its reads) to 92.9\% with 8 clients, 71.9\% with 32 and 42.8\% with 128. The throughput saturates at about 46{,}000 transactions/s from 4--8 clients onwards. Every commit goes through the \emph{single} validator, which serialises validation, so adding clients only adds contention. Beyond 8 clients the \emph{committed} throughput actually decreases (17{,}800/s with 128 clients against 44{,}300/s with 4).
+
+The success rate is essentially the same for all clients: all clients run the same workload and are statistically identical. The spread between the best and the worst client grows with the number of clients (0.3 percentage points with 4 clients, 8.5 with 128), because each client commits fewer transactions, so its individual rate is noisier. No client is systematically favoured.
+
+\subsection{Number of entries}
+
+\textbf{Experiment.} We varied the store size from 10 to 10{,}000 entries with 4 clients (Figure~\ref{fig:entries}).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[thr, xlabel={entries in the store}, xmode=log]
+\addplot coordinates {(10,53.8) (20,52.9) (50,47.8) (100,49.0) (200,47.8) (500,44.8) (1000,45.6) (5000,35.7) (10000,28.4)};
+\end{axis}
+\end{tikzpicture}\hfill
+\begin{tikzpicture}
+\begin{axis}[succ, xlabel={entries in the store}, xmode=log]
+\addplot+[range] coordinates {(10,42.85) +=(0,0.63) -=(0,0.42) (20,52.26) +=(0,0.66) -=(0,0.66) (50,68.16) +=(0,0.54) -=(0,0.51) (100,79.41) +=(0,0.18) -=(0,0.39) (200,88.34) +=(0,0.16) -=(0,0.21) (500,94.72) +=(0,0.18) -=(0,0.35) (1000,97.39) +=(0,0.22) -=(0,0.18) (5000,99.57) +=(0,0.05) -=(0,0.05) (10000,99.81) +=(0,0.04) -=(0,0.07)};
+\end{axis}
+\end{tikzpicture}
+\caption{Number of entries (4 clients, 4 reads, 4 writes).}
+\label{fig:entries}
+\end{figure}
+
+\textbf{Question.} With more entries, two transactions are less likely to touch the same entry, so the success rate rises from 42.9\% with 10 entries to 97.4\% with 1000 and 99.8\% with 10{,}000. The throughput \emph{falls} for large stores (45{,}600/s at 1000, 28{,}400/s at 10{,}000). The store is a tuple with one pid per entry, and it is copied into every transaction: the server sends it to the client in \texttt{\{transaction, Validator, Store\}}, and the client copies it again into the handler it spawns. The success rate is the same for all clients (spread below 1.1 points).
+
+\subsection{Number of read operations}
+
+\textbf{Experiment.} We varied the number of reads per transaction from 0 to 64, with 4 writes (Figure~\ref{fig:reads}).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[thr, xlabel={reads per transaction},
+             symbolic x coords={0,1,2,4,8,16,32,64}, xtick=data]
+\addplot coordinates {(0,121.6) (1,83.5) (2,60.9) (4,45.5) (8,28.2) (16,17.0) (32,9.2) (64,5.1)};
+\end{axis}
+\end{tikzpicture}\hfill
+\begin{tikzpicture}
+\begin{axis}[succ, xlabel={reads per transaction},
+             symbolic x coords={0,1,2,4,8,16,32,64}, xtick=data]
+\addplot+[range] coordinates {(0,100.00) +=(0,0.00) -=(0,0.00) (1,99.33) +=(0,0.04) -=(0,0.03) (2,98.65) +=(0,0.07) -=(0,0.09) (4,97.35) +=(0,0.14) -=(0,0.15) (8,95.07) +=(0,0.22) -=(0,0.19) (16,90.81) +=(0,0.79) -=(0,0.43) (32,84.00) +=(0,0.77) -=(0,0.64) (64,73.73) +=(0,1.00) -=(0,1.69)};
+\end{axis}
+\end{tikzpicture}
+\caption{Number of reads per transaction (4 clients, 1000 entries, 4 writes).}
+\label{fig:reads}
+\end{figure}
+
+\textbf{Question.} Every read adds an entry to the read set, and each one is a chance of being invalidated, so the success rate decreases with the number of reads (99.3\% with 1, 97.4\% with 4, 73.7\% with 64). Without reads, the read set is empty, there is nothing to validate, and every transaction commits. Reads are also what make transactions slow. A read is a synchronous round trip (client $\to$ handler $\to$ entry $\to$ handler $\to$ client), so the throughput drops from 121{,}600/s with no reads to 5{,}100/s with 64. Longer transactions are open for longer, which gives the other clients more time to invalidate them. The success rate is the same for all clients.
+
+\subsection{Number of write operations}
+
+\textbf{Experiment.} We varied the number of writes per transaction from 0 to 64, with 4 reads (Figure~\ref{fig:writes}).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[thr, xlabel={writes per transaction},
+             symbolic x coords={0,1,2,4,8,16,32,64}, xtick=data]
+\addplot coordinates {(0,51.0) (1,47.8) (2,48.2) (4,45.2) (8,41.5) (16,33.8) (32,27.1) (64,12.4)};
+\end{axis}
+\end{tikzpicture}\hfill
+\begin{tikzpicture}
+\begin{axis}[succ, xlabel={writes per transaction},
+             symbolic x coords={0,1,2,4,8,16,32,64}, xtick=data]
+\addplot+[range] coordinates {(0,100.00) +=(0,0.00) -=(0,0.00) (1,99.36) +=(0,0.04) -=(0,0.05) (2,98.66) +=(0,0.15) -=(0,0.13) (4,97.40) +=(0,0.11) -=(0,0.09) (8,94.73) +=(0,0.31) -=(0,0.20) (16,89.83) +=(0,0.31) -=(0,0.28) (32,80.18) +=(0,0.65) -=(0,0.71) (64,65.90) +=(0,0.87) -=(0,0.91)};
+\end{axis}
+\end{tikzpicture}
+\caption{Number of writes per transaction (4 clients, 1000 entries, 4 reads).}
+\label{fig:writes}
+\end{figure}
+
+\textbf{Question.} Writes do not make the transaction that performs them abort (only reads are validated), but every committed write invalidates the reads of the other active transactions. More writes per transaction therefore lower everybody's success rate: 99.4\% with 1 write, 97.4\% with 4 and 65.9\% with 64. Without writes, nothing ever changes and every transaction commits. Writes are cheaper than reads, since they are only buffered in the handler (no reply). The throughput therefore decreases more slowly than with reads (from 51{,}000/s to 12{,}400/s at 64 writes), because the write set the handler keeps and sends grows, and the validator has more updates to apply. The success rate is the same for all clients.
+
+\subsection{Ratio of read and write operations}
+
+\textbf{Experiment.} We kept 16 operations per transaction and varied how many of them are reads, from 0 (only writes) to 16 (only reads) (Figure~\ref{fig:ratio}).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[thr, xlabel={reads out of 16 operations}, xtick={0,2,4,6,8,10,12,14,16}]
+\addplot coordinates {(0,40.4) (2,45.0) (4,36.8) (6,30.6) (8,26.9) (10,24.1) (12,20.6) (14,18.8) (16,16.8)};
+\end{axis}
+\end{tikzpicture}\hfill
+\begin{tikzpicture}
+\begin{axis}[succ, xlabel={reads out of 16 operations}, xtick={0,2,4,6,8,10,12,14,16}]
+\addplot+[range] coordinates {(0,100.00) +=(0,0.00) -=(0,0.00) (2,94.90) +=(0,0.17) -=(0,0.30) (4,92.17) +=(0,0.30) -=(0,0.37) (6,90.94) +=(0,0.36) -=(0,0.17) (8,90.69) +=(0,0.25) -=(0,0.26) (10,91.21) +=(0,0.20) -=(0,0.20) (12,93.01) +=(0,0.17) -=(0,0.31) (14,95.75) +=(0,0.26) -=(0,0.27) (16,100.00) +=(0,0.00) -=(0,0.00)};
+\end{axis}
+\end{tikzpicture}
+\caption{Ratio of reads and writes with 16 operations per transaction (4 clients, 1000 entries).}
+\label{fig:ratio}
+\end{figure}
+
+\textbf{Question.} The success rate is U-shaped. A conflict needs both a \emph{read} (which can be invalidated) and a \emph{write} (which invalidates it), so its probability grows with the product $R\cdot W$. That product is largest for an even mix (8/8: 90.7\%) and zero at both ends: write-only transactions have nothing to validate, and read-only transactions never change anything, so both commit 100\% of the time. The throughput falls steadily as the share of reads grows (from about 40{,}000--45{,}000/s to 16{,}800/s), for the reasons given in the previous two subsections.
+
+\subsection{Percentage of accessed entries}
+
+\textbf{Code.} \texttt{client:start/6} takes an extra argument \texttt{Accessed}, the size of the subset. The client process (not its creator) draws its own subset with the statement's \texttt{lists:sort([\{rand:uniform(), E\} || \dots])} trick. Erlang's random state is per process, so every client gets a different, non-contiguous subset of the same size. The subset is stored as a tuple, and \texttt{do\_read}/\texttt{do\_write} pick a random \emph{position} in it and use the store index found there. \texttt{client:start/5} keeps the old behaviour (the whole store). \texttt{opty:start/6} converts the percentage into \texttt{Accessed = max(1, round(Entries * Percentage / 100))}.
+
+\begin{lstlisting}
+start(ClientID, Entries, Reads, Writes, Server, Accessed) ->
+  spawn(fun() -> Subset = list_to_tuple(subset(Entries, Accessed)),
+                 open(ClientID, Subset, Reads, Writes, Server, 0, 0) end).
+subset(Entries, Accessed) ->
+  lists:sublist([X || {_, X} <- lists:sort([{rand:uniform(), E} ||
+                                            E <- lists:seq(1, Entries)])], Accessed).
+pick(Entries) -> element(rand:uniform(tuple_size(Entries)), Entries).
+\end{lstlisting}
+
+\textbf{Experiment.} We varied the accessed percentage from 1\% (10 entries per client) to 100\%, with the baseline workload (Figure~\ref{fig:percent}).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[thr, xlabel={store accessed by each client (\%)},
+             symbolic x coords={1,2,5,10,25,50,75,100}, xtick=data]
+\addplot coordinates {(1,53.2) (2,47.5) (5,47.6) (10,46.1) (25,46.3) (50,45.0) (75,45.5) (100,44.5)};
+\end{axis}
+\end{tikzpicture}\hfill
+\begin{tikzpicture}
+\begin{axis}[succ, xlabel={store accessed by each client (\%)},
+             symbolic x coords={1,2,5,10,25,50,75,100}, xtick=data, ymin=92, ymax=100.5]
+\addplot+[range] coordinates {(1,100.00) +=(0,0.00) -=(0,0.00) (2,97.75) +=(0,2.25) -=(0,4.49) (5,98.26) +=(0,1.41) -=(0,0.88) (10,97.75) +=(0,0.62) -=(0,0.56) (25,97.27) +=(0,0.27) -=(0,0.19) (50,97.33) +=(0,0.13) -=(0,0.15) (75,97.35) +=(0,0.13) -=(0,0.12) (100,97.29) +=(0,0.16) -=(0,0.20)};
+\end{axis}
+\end{tikzpicture}
+\caption{Percentage of the store accessed by each client (4 clients, 1000 entries, 4 reads, 4 writes). Note the zoomed vertical axis.}
+\label{fig:percent}
+\end{figure}
+
+\textbf{Question.} Surprisingly, the \emph{average} success rate hardly depends on the percentage (97.3\% at 100\%, 97.8\% at 10\% and 2\%). There are two opposite effects. With a subset of $S$ entries, another client's subset contains a given entry with probability $\approx S/E$, so there are fewer shared entries. But a shared entry is written by that client with probability $1/S$ per write instead of $1/E$, so it is hit much more often. The product is $1/E$ again: \emph{on average} the conflict rate does not change. What changes is the \emph{variance}. With small subsets, the conflicts depend on how much a client's subset happens to overlap with the others: at 2\% (20 entries) the clients ranged from 93.3\% to 100\% success, against 97.1--97.5\% at 100\%. At 1\% (10 entries) the expected overlap between 4 random subsets is less than one entry, and in all 3 trials the subsets happened to be disjoint, so every client committed 100\%. So with partial access \textbf{the success rate is no longer the same for all clients}: clients whose subsets overlap more abort more. The throughput is similar for all percentages, and a bit higher at 1\% because no transaction aborts.
+
+\subsection{Distributed execution}
+
+\textbf{Code.} The other modules are unchanged. \texttt{opty} gets \texttt{start\_dist/5,6}, and the local \texttt{start} is kept:
+
+\begin{enumerate}
+\item Both Erlang instances are started as named nodes with the same cookie and code path: \texttt{erl -sname opty-srv -setcookie opty -pa build/backward} and \texttt{erl -sname opty -setcookie opty -pa build/backward}. \texttt{start\_dist} is called on the client node.
+\item The server is created \emph{in} \texttt{opty-srv} with \texttt{rpc:call(SrvNode, opty, start\_server, [Entries])}, which runs \texttt{register(s, server:start(Entries))} there. \texttt{register/2} is local to the node that calls it, so \texttt{s} is a locally registered name on \texttt{opty-srv}, as required. The server is spawned without a link, so it outlives the temporary \texttt{rpc} process.
+\item \texttt{rpc:call} is synchronous, so the clients are only created after \texttt{s} has been registered. They receive the server as the remote name \texttt{\{s, 'opty-srv@Host'\}} instead of \texttt{s}. \texttt{Server ! \{open, self()\}} works the same for both forms.
+\end{enumerate}
+
+\begin{lstlisting}
+start_dist(Clients, Entries, Reads, Writes, Time, Percentage) ->
+  SrvNode = node_name('opty-srv'),
+  pong = net_adm:ping(SrvNode),
+  ok = rpc:call(SrvNode, opty, start_server, [Entries]),  % s is registered
+  Server = {s, SrvNode},
+  L = startClients(Clients, [], Entries, Reads, Writes, Accessed, Server),
+  timer:sleep(Time*1000),
+  stop(L, Server).
+start_server(Entries) -> register(s, server:start(Entries)), ok.
+\end{lstlisting}
+
+\textbf{Experiment.} We ran \texttt{opty-srv} and \texttt{opty} as two Erlang instances and called \texttt{opty:start\_dist(4, 1000, 4, 4, 2)} on \texttt{opty}, followed immediately by \texttt{opty:start\_dist(4, 1000, 4, 4, 2, 10)}. The success rate was the same as locally.
+
+\noindent\textbf{Video:} Attached with the source code.
+
+% \textbf{Question.} We verified it by asking each process for its node: the \textbf{client} runs where \texttt{start\_dist} was called (\texttt{opty}). The \textbf{server} runs in \texttt{opty-srv}, and so does the \textbf{validator}, which the server spawns in \texttt{init}. The entries of the store (also spawned by the server) run there too. The \textbf{handler} runs in the \emph{client's} instance (\texttt{opty}), because the client spawns it after receiving \texttt{\{transaction, Validator, Store\}}. This is the design choice of the statement: the handler is linked to its client and dies with it, without taking the server down. As a consequence, every read (handler $\leftrightarrow$ entry) and every \texttt{validate} message (handler $\to$ validator) crosses the network.
+
+\subsection{Other concurrency control techniques}
+
+\subsubsection{Forward validation}
+
+\textbf{Code.} Forward validation checks the \emph{write} set of the validating transaction against the read sets of the transactions that are still \emph{active}, instead of checking its read set against transactions that have already committed.
+
+\begin{itemize}
+\item \textbf{entry}: the state is \texttt{\{Value, Readers\}}, the list of active transactions (handler pids) that have read the entry. Timestamps are no longer needed. A \texttt{read} adds the reader. \texttt{\{check, Tag, TxId, From\}} answers \texttt{abort} if any \emph{other} transaction is in \texttt{Readers}, and \texttt{ok} otherwise. \texttt{\{forget, TxId\}} removes a transaction that has finished.
+\item \textbf{handler}: the read set is just the list of entries read (to unregister from them later). The handler pid identifies the transaction and is sent along: \texttt{\{validate, Ref, self(), Reads, Writes, Client\}}.
+\item \textbf{validator}: sends \texttt{check} to every entry in the write set. If all say \texttt{ok}, it applies the writes; otherwise it aborts the \emph{validating} transaction. In both cases it then sends \texttt{forget} to every entry that the transaction read. Read-only transactions always commit.
+\end{itemize}
+
+% There is one subtle point. The writes reach different entries at slightly different times. A reader could read X before the new value arrives and Y after it, and then commit (it is read-only), which is not serialisable. To prevent it, an entry that has answered a \texttt{check} \emph{locks} itself until it receives the validator's decision \texttt{\{Tag, \{write, V\}\}} or \texttt{\{Tag, release\}} (selective receive), so no read is served in between. Only the validator locks entries, one transaction at a time, so this cannot deadlock. Without the lock, our consistency test found 8{,}300--8{,}900 inconsistent committed reads per 3\,s run. With it, there were none, and the lost-update test also passed.
+
+\begin{lstlisting}
+entry(Value, Readers) ->
+  receive
+    {read, Ref, From} -> From ! {Ref, self(), Value},
+                         entry(Value, add(From, Readers));
+    {check, Tag, TxId, From} ->
+      case lists:delete(TxId, Readers) of
+        [] -> From ! {Tag, ok};
+        _  -> From ! {Tag, abort}
+      end,
+      locked(Value, Readers, Tag);
+    {forget, TxId} -> entry(Value, lists:delete(TxId, Readers));
+    ...
+locked(Value, Readers, Tag) ->
+  receive {Tag, {write, New}} -> entry(New, Readers);
+          {Tag, release}      -> entry(Value, Readers)
+  end.
+\end{lstlisting}
+
+\textbf{Experiment.} We repeated the clients experiment with both techniques, at the baseline (1000 entries) and with a more contended store of 100 entries (Figure~\ref{fig:forward}).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[thr, xlabel={concurrent clients}, xmode=log, log basis x=2,
+             xtick={1,2,4,8,16,32,64,128}, xticklabels={1,2,4,8,16,32,64,128},
+             ylabel={committed ($10^3$/s)}, ymax=55,
+             legend columns=4, legend to name=fwdleg,
+             legend style={/tikz/every even column/.append style={column sep=8pt}}]
+\addplot coordinates {(1,27.4) (2,38.2) (4,44.3) (8,43.0) (16,37.5) (32,30.8) (64,23.3) (128,17.8)};
+\addplot coordinates {(1,24.7) (2,35.1) (4,39.1) (8,39.9) (16,32.4) (32,25.4) (64,13.4) (128,4.9)};
+\addplot[dashed, mark=o, blue] coordinates {(1,31.0) (2,38.1) (4,39.2) (8,33.9) (16,22.1) (32,12.7) (64,8.5) (128,5.2)};
+\addplot[dashed, mark=square, red] coordinates {(1,26.1) (2,33.3) (4,33.2) (8,22.4) (16,6.3) (32,0.5) (64,0.0) (128,0.0)};
+\legend{backward 1000, forward 1000, backward 100, forward 100}
+\end{axis}
+\end{tikzpicture}\hfill
+\begin{tikzpicture}
+\begin{axis}[succ, xlabel={concurrent clients}, xmode=log, log basis x=2,
+             xtick={1,2,4,8,16,32,64,128}, xticklabels={1,2,4,8,16,32,64,128},
+             ymin=0]
+\addplot+[range] coordinates {(1,100.00) +=(0,0.00) -=(0,0.00) (2,99.21) +=(0,0.08) -=(0,0.06) (4,97.35) +=(0,0.13) -=(0,0.16) (8,92.93) +=(0,0.63) -=(0,0.29) (16,84.27) +=(0,0.87) -=(0,0.92) (32,71.91) +=(0,1.51) -=(0,2.08) (64,57.45) +=(0,3.55) -=(0,2.64) (128,42.80) +=(0,3.53) -=(0,4.93)};
+\addplot+[range] coordinates {(1,100.00) +=(0,0.00) -=(0,0.00) (2,99.49) +=(0,0.05) -=(0,0.04) (4,97.78) +=(0,0.23) -=(0,0.11) (8,92.59) +=(0,0.67) -=(0,0.51) (16,81.77) +=(0,1.18) -=(0,1.07) (32,63.25) +=(0,1.63) -=(0,2.01) (64,37.99) +=(0,3.27) -=(0,3.76) (128,13.92) +=(0,4.51) -=(0,3.47)};
+\addplot+[dashed, mark=o, blue, range] coordinates {(1,100.00) +=(0,0.00) -=(0,0.00) (2,91.88) +=(0,0.15) -=(0,0.11) (4,79.40) +=(0,0.48) -=(0,0.55) (8,62.88) +=(0,0.68) -=(0,0.65) (16,43.35) +=(0,1.17) -=(0,0.86) (32,28.76) +=(0,1.93) -=(0,1.69) (64,18.43) +=(0,2.09) -=(0,2.43) (128,11.49) +=(0,2.80) -=(0,2.99)};
+\addplot+[dashed, mark=square, red, range] coordinates {(1,100.00) +=(0,0.00) -=(0,0.00) (2,93.27) +=(0,0.11) -=(0,0.09) (4,79.02) +=(0,0.40) -=(0,0.56) (8,48.30) +=(0,1.75) -=(0,1.97) (16,13.91) +=(0,0.62) -=(0,0.76) (32,1.28) +=(0,0.76) -=(0,0.45) (64,0.12) +=(0,0.50) -=(0,0.12) (128,0.01) +=(0,0.14) -=(0,0.01)};
+\end{axis}
+\end{tikzpicture}
+
+\vspace{2pt}\ref{fwdleg}
+\caption{Backward vs.\ forward validation: committed transactions per second (left) and success rate (right), with 1000 (solid) and 100 (dashed) entries, 4 reads and 4 writes.}
+\label{fig:forward}
+\end{figure}
+
+At low contention the two techniques are equivalent: with 2--4 clients and 1000 entries, forward validation even commits slightly more (97.8\% against 97.4\% with 4 clients). As contention grows, forward validation degrades much faster. With 1000 entries and 128 clients it commits 13.9\% of the transactions against 42.8\%. With 100 entries it collapses: 1.3\% with 32 clients and practically 0 from 64 clients, while backward validation still commits 11--29\%. Its total throughput is also 6--16\% lower (1000 entries), because of the extra \texttt{forget} messages and the locking during validation.
+
+Backward validation aborts a transaction only if an entry it read \emph{was actually overwritten} by a transaction that committed. Forward validation aborts a writer if any \emph{active} transaction has merely \emph{read} one of the entries it wants to write, even if that reader will abort itself later. With many clients there is almost always someone reading, so writers keep aborting each other, and aborted transactions keep blocking others while they are active. In our workload every transaction writes, so almost nothing commits. Forward validation favours readers (read-only transactions always commit). 
+% Its advantage is flexibility: since the conflicting transactions are still active, the validator could abort \emph{them} instead of the validating one, or make the validator wait. Our implementation uses the simplest policy, abort the validating transaction, which suffers most from writer starvation. Per-client success rates are again the same for all clients in both techniques.
+
+\section{Personal opinion}
+
+The idea of building mutable shared state out of processes makes it very clear what ``validation'' means in message terms. We think it should be kept in next year's course. We would suggest making the reference \texttt{opty} wait for the server to stop, and giving the clients the store in a way that is not copied on every transaction.
+
+\end{document}

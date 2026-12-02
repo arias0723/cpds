@@ -1,0 +1,10 @@
+build/
+*.beam
+erl_crash.dump
+experiments/run.log
+*.aux
+*.fls
+*.fdb_latexmk
+*.log
+*.out
+*.synctex.gz

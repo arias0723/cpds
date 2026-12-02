@@ -12,7 +12,8 @@ init(N) ->
 server(Validator, Store) ->
     receive 
         {open, Client} ->
-            %% TODO: ADD SOME CODE
+            %% the client creates (and links to) its own handler
+            Client ! {transaction, Validator, Store},
             server(Validator, Store);
         stop ->
             Validator ! stop,

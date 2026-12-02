@@ -10,14 +10,14 @@ init(Value) ->
 entry(Value, Time) ->
     receive
         {read, Ref, From} ->
-            %% TODO: ADD SOME CODE
+            From ! {Ref, self(), Value, Time},
             entry(Value, Time);
         {write, New} ->
-            entry(... , ...);  %% TODO: COMPLETE
+            entry(New, make_ref());  % new value, new unique "timestamp"
         {check, Ref, Readtime, From} ->
-            if 
-                 ... == ... ->   %% TODO: COMPLETE
-                    %% TODO: ADD SOME CODE
+            if
+                 Readtime == Time ->
+                    From ! {Ref, ok};
                 true ->
                     From ! {Ref, abort}
             end,
