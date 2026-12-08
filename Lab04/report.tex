@@ -52,7 +52,7 @@
   \textbf{Shahroz Ali} -- shahroz.ali@estudiantat.upc.edu \\
   \textbf{Jose Ricardo Arias Perez} -- jose.ricardo.arias@estudiantat.upc.edu \\[4pt]
 }
-\date{\normalsize November 30th, 2026}
+\date{\normalsize December 8th, 2026}
 
 \begin{document}
 
@@ -60,10 +60,11 @@
 
 \section{Introduction}
 
-This seminar implements \emph{Opty}, a transaction server that uses \emph{optimistic concurrency control} with backward validation. Transactions run without locks. Each one reads values and records their unique ``timestamp'', and buffers its writes locally. At commit, a single validator checks that nothing the transaction read has been overwritten in the meantime. If nothing has, it applies the writes; otherwise the transaction aborts. The store is shared mutable state built from Erlang processes (one per entry) that can be accessed concurrently and even remotely.\\
+This seminar implements \emph{Opty}, a transaction server that uses \emph{optimistic concurrency control} with backward validation. Transactions run without locks. Each one reads values and records their unique ``timestamp'', and buffers its writes locally. At commit, a single validator checks that nothing the transaction read has been overwritten in the meantime. If nothing has, it applies the writes; otherwise the transaction aborts. The store is shared mutable state built from Erlang processes (one per entry) that can be accessed concurrently and even remotely.
+
 We complete the code, study how each workload parameter affects the success rate, run the server on a separate Erlang node, and implement \emph{forward validation} as an alternative.
 
-% \paragraph{Methodology.} A headless benchmark (\texttt{experiments/bench.erl}) runs the unmodified \texttt{server}, \texttt{client} and \texttt{handler} modules. Each configuration runs for 3 trials of 3\,s, and every client reports its total and committed transactions. Configurations run one at a time, because the number of transactions is itself a measurement. \emph{Transactions} is the mean number of transactions (committed or aborted) per second, summed over all clients. \emph{Success rate} is committed/total over all clients and trials. The error bars on success rates show the lowest and highest rate of a \emph{single client} in any trial. Following the statement's hint, every experiment varies one parameter around a low-conflict \textbf{baseline: 4 clients, 1000 entries, 4 reads and 4 writes per transaction, 100\% of the store accessed}, which commits 97.4\% of the transactions. \texttt{experiments/run\_experiments.sh} reproduces all 74 configurations in about 13 minutes on an Apple M2 (8 cores). The variation in throughput between trials (standard deviation over mean) has a median of 3.9\%. It exceeds 10\% in 8 configurations with many clients, and reaches 48\% in one (forward validation, 64 clients, 100 entries), partly because other applications were running. Success rates are much more stable.
+\paragraph{Methodology.} A headless benchmark (\texttt{experiments/bench.erl}) runs the unmodified \texttt{server}, \texttt{client} and \texttt{handler} modules. Each configuration runs for 3 trials of 3\,s, and every client reports its total and committed transactions. Configurations run one at a time, because the number of transactions is itself a measurement. \emph{Transactions} is the mean number of transactions (committed or aborted) per second, summed over all clients. \emph{Success rate} is committed/total over all clients and trials. The error bars on success rates show the lowest and highest rate of a \emph{single client} in any trial. Following the statement's hint, every experiment varies one parameter around a low-conflict \textbf{baseline: 4 clients, 1000 entries, 4 reads and 4 writes per transaction, 100\% of the store accessed}, which commits 97.4\% of the transactions. \texttt{experiments/run\_experiments.sh} reproduces all 74 configurations in about 13 minutes on an Apple M2 (8 cores).
 
 % \paragraph{Correctness.} Before measuring, we checked the implementation with two tests (\path{experiments/occ_test.erl}). In the \emph{lost-update} test, 1--32 clients repeatedly read entry~1 and write its value plus one. The final value always equalled the number of commits. In the \emph{consistency} test, writers set entries 1 and 2 to the same value, and readers read both: no committed reader saw different values. As a check that the tests can fail, a validator that always commits lost 82\% of the updates.
 
@@ -100,7 +101,7 @@ We complete the code, study how each workload parameter affects the success rate
 
 \textbf{Question.} More clients means more transactions committing while a given transaction runs, so more of its reads are invalidated. The success rate falls from 100\% with one client (nobody else can invalidate its reads) to 92.9\% with 8 clients, 71.9\% with 32 and 42.8\% with 128. The throughput saturates at about 46{,}000 transactions/s from 4--8 clients onwards. Every commit goes through the \emph{single} validator, which serialises validation, so adding clients only adds contention. Beyond 8 clients the \emph{committed} throughput actually decreases (17{,}800/s with 128 clients against 44{,}300/s with 4).
 
-The success rate is essentially the same for all clients: all clients run the same workload and are statistically identical. The spread between the best and the worst client grows with the number of clients (0.3 percentage points with 4 clients, 8.5 with 128), because each client commits fewer transactions, so its individual rate is noisier. No client is systematically favoured.
+The success rate is essentially the same for all clients: all clients run the same workload and are statistically identical. The spread between the best and the worst client grows with the number of clients (0.3 percentage points with 4 clients, 8.5 with 128), because each client commits fewer transactions, so its individual rate is noisier.
 
 \subsection{Number of entries}
 
@@ -122,7 +123,7 @@ The success rate is essentially the same for all clients: all clients run the sa
 \label{fig:entries}
 \end{figure}
 
-\textbf{Question.} With more entries, two transactions are less likely to touch the same entry, so the success rate rises from 42.9\% with 10 entries to 97.4\% with 1000 and 99.8\% with 10{,}000. The throughput \emph{falls} for large stores (45{,}600/s at 1000, 28{,}400/s at 10{,}000). The store is a tuple with one pid per entry, and it is copied into every transaction: the server sends it to the client in \texttt{\{transaction, Validator, Store\}}, and the client copies it again into the handler it spawns. The success rate is the same for all clients (spread below 1.1 points).
+\textbf{Question.} With more entries, two transactions are less likely to touch the same entry, so the success rate rises from 42.9\% with 10 entries to 97.4\% with 1000 and 99.8\% with 10{,}000. The throughput \emph{falls} for large stores (45{,}600/s at 1000, 28{,}400/s at 10{,}000). The store is a tuple with one pid per entry, and it is copied into every transaction: the server sends it to the client in \texttt{\{transaction, Validator, Store\}}, and the client copies it again into the handler it spawns. The success rate is the same for all clients.
 
 \subsection{Number of read operations}
 
